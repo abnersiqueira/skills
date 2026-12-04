@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""skillsctl: keep this repo's agent skills installed, deduplicated and repaired across agents.
+
+Commands:
+  install                    same as `check --fix`, with full output
+  check [--fix] [--quiet]    report drift (exit 1 when drift and no --fix); --fix repairs it
+  status                     links per agent, vendored and archived skills
+  sync [NAME...] [--apply]   compare vendored skills with their upstream git source
+  restore [NAME...]          bring archived absorbed skills back as installed skills
+
+What --fix does, idempotently:
+  1. Links every skill in skills/ and config externalSkills into each agent's skill folder (config/agents.json) and
+     removes copies from folders another agent would read twice (~/.agents/skills, OpenCode).
+  2. Archives absorbed skills (vendor/SOURCES.json of those skills) found in any scanned folder.
+  3. Removes absorbed skills from the `npx skills` lock, so `npx skills update` skips them.
+  4. Adds `permission.skill.<name>: deny` for absorbed skills to OpenCode's global config.
+  5. Repoints broken links into ~/.claude/plugins/cache to the plugin's current version,
+     and removes other broken links in the scanned folders.
+  6. Renders ~/.codex/AGENTS.md and ~/.codex/agents/ from the Claude Code originals (config: codex).
+Machine state (archive, manifest, kept list) lives in ~/.local/state/skillsctl/.
+"""
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HOME = os.path.expanduser("~")
+REPO = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+CONFIG = json.load(open(os.path.join(REPO, "config", "agents.json")))
+STATE = os.path.join(HOME, ".local", "state", "skillsctl")
+MANIFEST = os.path.join(STATE, "manifest.json")
+KEPT = os.path.join(STATE, "kept.json")
+
+
+def x(p):
+    return os.path.expanduser(p)
+
+
+def short(p):
+    return p.replace(HOME, "~")
+
+
+def now():
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return default
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    mode = os.stat(path).st_mode & 0o777 if os.path.exists(path) else None
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    if mode is not None:
+        os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def backup_once(path, label):
+    dst = os.path.join(STATE, "backups", label)
+    if os.path.exists(path) and not os.path.exists(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(path, dst)
+
+
+def external_skills():
+    """Skills kept in another repo (config: externalSkills), linked like this repo's own."""
+    return CONFIG.get("externalSkills", {})
+
+
+def skill_root(name):
+    ext = external_skills().get(name)
+    return x(ext["path"]) if ext else os.path.join(REPO, "skills", name)
+
+
+def repo_skills():
+    base = os.path.join(REPO, "skills")
+    names = {n for n in (os.listdir(base) if os.path.isdir(base) else []) if os.path.isfile(os.path.join(base, n, "SKILL.md"))}
+    names |= {n for n in external_skills() if os.path.isfile(os.path.join(skill_root(n), "SKILL.md"))}
+    return sorted(names)
+
+
+def agents_for(name, dirs):
+    """A plugin already gives Claude Code its copy of a skill (uxlab, taste); a link would list it twice."""
+    meta = external_skills().get(name) or CONFIG.get("repoSkills", {}).get(name, {})
+    skip = meta.get("skipAgents", [])
+    return {a: d for a, d in dirs.items() if a not in skip}
+
+
+def stale_plugin_links(run):
+    """Drop links this tool made for a skill that a plugin now serves to that agent."""
+    dirs = agent_dirs()
+    for s in repo_skills():
+        target = os.path.realpath(skill_root(s))
+        for agent, d in dirs.items():
+            if agent in agents_for(s, dirs):
+                continue
+            link = os.path.join(d, s)
+            if os.path.islink(link) and os.path.realpath(link) == target:
+                if run.fix:
+                    os.unlink(link)
+                run.note("unlink", f"{short(link)} (served by its plugin)")
+
+
+def vendored():
+    out = {}
+    for s in repo_skills():
+        src = os.path.join(skill_root(s), "vendor", "SOURCES.json")
+        if os.path.exists(src):
+            for name, meta in json.load(open(src))["skills"].items():
+                out[name] = dict(meta, hub=s)
+    return out
+
+
+def absorbed():
+    kept = set(load_json(KEPT, []))
+    return {n: m for n, m in vendored().items() if n not in kept}
+
+
+def agent_dirs():
+    return {a: x(c["skills"]) for a, c in CONFIG["agents"].items() if os.path.isdir(os.path.dirname(x(c["skills"])))}
+
+
+class Run:
+    def __init__(self, fix):
+        self.fix = fix
+        self.actions = []
+        self.manifest = load_json(MANIFEST, {"archived": [], "lock": {}, "opencode": [], "links": []})
+
+    def note(self, kind, msg):
+        self.actions.append((kind, msg))
+
+    def save(self):
+        if self.fix and self.actions:
+            save_json(MANIFEST, self.manifest)
+
+    def archive(self, path, name, reason):
+        """Move a real skill folder (or drop a symlink) out of an agent's view, recording how to undo it."""
+        rec = {"name": name, "path": path, "reason": reason, "at": now()}
+        if os.path.islink(path):
+            rec.update(kind="symlink", target=os.readlink(path))
+            if self.fix:
+                os.unlink(path)
+        else:
+            dst = os.path.join(STATE, "archive", name, now() + "-" + path.strip("/").replace("/", "_"))
+            rec.update(kind="dir", archived=dst)
+            if self.fix:
+                pristine = vendored().get(name)
+                if pristine:
+                    src = os.path.join(skill_root(pristine["hub"]), "vendor", name, "SKILL.upstream.md")
+                    if os.path.exists(src) and os.path.exists(os.path.join(path, "SKILL.md")):
+                        shutil.copy2(src, os.path.join(path, "SKILL.md"))
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(path, dst)
+        if self.fix:
+            self.manifest["archived"].append(rec)
+        self.note("archive", f"{short(path)} ({reason})")
+
+
+def step_links(run):
+    stale_plugin_links(run)
+    dirs = agent_dirs()
+    never = [x(p) for p in CONFIG["neverLinkIn"]]
+    # Links this tool made earlier (say, before the repo moved) are repointed, never archived.
+    ours = {r["link"] for r in run.manifest["links"] if "target" in r}
+    for s in repo_skills():
+        target = skill_root(s)
+        for agent, d in agents_for(s, dirs).items():
+            link = os.path.join(d, s)
+            if os.path.islink(link) and os.path.realpath(link) == os.path.realpath(target):
+                continue
+            if os.path.islink(link) and link in ours:
+                if run.fix:
+                    os.unlink(link)
+            elif os.path.lexists(link):
+                run.archive(link, s, f"replaced by repo skill for {agent}")
+            if run.fix:
+                os.makedirs(d, exist_ok=True)
+                os.symlink(target, link)
+                run.manifest["links"].append({"link": link, "target": target, "at": now()})
+            run.note("link", f"{short(link)} -> {short(target)}")
+        for d in never:
+            dup = os.path.join(d, s)
+            if os.path.lexists(dup):
+                run.archive(dup, s, "duplicate in a folder OpenCode/Pi already scan")
+    bindir = x("~/.local/bin")
+    cli = os.path.join(bindir, "skillsctl")
+    me = os.path.join(REPO, "bin", "skillsctl")
+    if os.path.isdir(bindir) and not (os.path.islink(cli) and os.path.realpath(cli) == os.path.realpath(me)):
+        if not os.path.lexists(cli) or os.path.islink(cli):
+            if run.fix:
+                if os.path.lexists(cli):
+                    os.unlink(cli)
+                os.symlink(me, cli)
+            run.note("link", f"{short(cli)} -> {short(me)}")
+
+
+def step_absorbed(run):
+    names = absorbed()
+    for d in [x(p) for p in CONFIG["scanPaths"]]:
+        if not os.path.isdir(d):
+            continue
+        for n in names:
+            p = os.path.join(d, n)
+            if os.path.lexists(p):
+                run.archive(p, n, "absorbed by " + names[n]["hub"])
+
+
+def step_lock(run):
+    path = x(CONFIG["npxSkillsLock"])
+    lock = load_json(path, None)
+    if not lock or "skills" not in lock:
+        return
+    hits = [n for n in absorbed() if n in lock["skills"]]
+    if not hits:
+        return
+    if run.fix:
+        backup_once(path, "skill-lock.json")
+        for n in hits:
+            run.manifest["lock"][n] = lock["skills"].pop(n)
+        save_json(path, lock)
+    run.note("lock", f"{len(hits)} absorbed entries in {short(path)}: {', '.join(hits)}")
+
+
+def step_opencode(run):
+    path = x(CONFIG["opencodeConfig"])
+    if not os.path.isdir(os.path.dirname(path)):
+        return
+    cfg = load_json(path, {"$schema": "https://opencode.ai/config.json"})
+    perm = cfg.setdefault("permission", {})
+    rules = perm.get("skill")
+    if isinstance(rules, str):
+        rules = {"*": rules}
+    rules = rules or {}
+    kept = set(load_json(KEPT, []))
+    want = {n for n in absorbed()}
+    missing = sorted(n for n in want if rules.get(n) != "deny")
+    stale = sorted(n for n in kept if rules.get(n) == "deny" and n in run.manifest.get("opencode", []))
+    if not missing and not stale:
+        return
+    if run.fix:
+        backup_once(path, "opencode.json")
+        for n in missing:
+            rules[n] = "deny"
+        for n in stale:
+            rules.pop(n, None)
+        perm["skill"] = rules
+        save_json(path, cfg)
+        run.manifest["opencode"] = sorted(set(run.manifest.get("opencode", [])) | set(missing))
+    if missing:
+        run.note("opencode", f"deny {len(missing)} absorbed skills in {short(path)}")
+    if stale:
+        run.note("opencode", f"allow again (kept): {', '.join(stale)}")
+
+
+def active_plugin_dirs():
+    """installPath of every Claude Code plugin, keyed by '<marketplace>/<plugin>' (user scope wins)."""
+    reg = load_json(x(CONFIG.get("pluginRegistry", "~/.claude/plugins/installed_plugins.json")), {}).get("plugins", {})
+    out = {}
+    for key, entries in reg.items():
+        plugin, _, mkt = key.partition("@")
+        for e in sorted(entries, key=lambda e: e.get("scope") != "user"):
+            if os.path.isdir(e.get("installPath", "")):
+                out[f"{mkt}/{plugin}"] = e["installPath"]
+                break
+    return out
+
+
+def plugin_target(target, active):
+    """Where a link into the plugin cache should point now: the active version first, newest version after."""
+    cache = x(CONFIG["pluginCache"]).rstrip("/") + "/"
+    if not target.startswith(cache):
+        return None
+    parts = target.rstrip("/")[len(cache):].split("/")
+    if len(parts) < 4:
+        return None
+    mkt, plugin, ver, rest = parts[0], parts[1], parts[2], parts[3:]
+    base = os.path.join(cache, mkt, plugin)
+    if not os.path.isdir(base):
+        return None
+    versions = sorted((os.path.join(base, v) for v in os.listdir(base) if os.path.isdir(os.path.join(base, v))),
+                      key=os.path.getmtime, reverse=True)
+    if f"{mkt}/{plugin}" in active:
+        versions = [active[f"{mkt}/{plugin}"]] + [v for v in versions if v != active[f"{mkt}/{plugin}"]]
+    for v in versions:
+        cand = os.path.join(v, *rest)
+        if os.path.exists(os.path.join(cand, "SKILL.md")):
+            return cand
+    for v in versions:
+        for root, dirs, files in os.walk(v):
+            if root[len(v):].count(os.sep) > 6:
+                dirs[:] = []
+                continue
+            if os.path.basename(root) == rest[-1] and "SKILL.md" in files:
+                return root
+    return None
+
+
+def step_broken(run):
+    """Broken links: repoint plugin-cache links, drop the rest. Stale plugin links follow the active version."""
+    active = active_plugin_dirs()
+    cache = x(CONFIG["pluginCache"]).rstrip("/") + "/"
+    for d in [x(p) for p in CONFIG["scanPaths"]]:
+        if not os.path.isdir(d):
+            continue
+        for n in sorted(os.listdir(d)):
+            p = os.path.join(d, n)
+            if not os.path.islink(p):
+                continue
+            old = os.readlink(p)
+            full = old if os.path.isabs(old) else os.path.normpath(os.path.join(os.path.dirname(p), old))
+            broken = not os.path.exists(p)
+            if not broken:
+                parts = full[len(cache):].split("/") if full.startswith(cache) else []
+                act = active.get("/".join(parts[:2])) if len(parts) >= 3 else None
+                if not act or os.path.realpath(full).startswith(os.path.realpath(act) + "/"):
+                    continue
+            new = plugin_target(full, active)
+            if new and os.path.realpath(new) != os.path.realpath(full):
+                if run.fix:
+                    os.unlink(p)
+                    os.symlink(new, p)
+                    run.manifest["links"].append({"link": p, "target": new, "was": old, "at": now()})
+                run.note("repoint" if broken else "repoint-stale", f"{short(p)} -> {short(new)}")
+            elif broken:
+                if run.fix:
+                    os.unlink(p)
+                    run.manifest["links"].append({"link": p, "removed": old, "at": now()})
+                run.note("broken", f"{short(p)} -> {short(old)} (target gone)")
+
+
+def toml_str(s):
+    return json.dumps(s, ensure_ascii=False)
+
+
+def agent_toml(md, name):
+    """A Claude Code agent file as a Codex agent: frontmatter gives the description, the body the instructions."""
+    text = open(md, encoding="utf-8").read()
+    _, front, body = text.split("---\n", 2)
+    desc = next((l.split(":", 1)[1].strip() for l in front.splitlines() if l.startswith("description:")), name)
+    body = body.strip().replace("\\", "\\\\").replace('"""', '\\"\\"\\"')
+    return f'name = {toml_str(name)}\ndescription = {toml_str(desc)}\n\ndeveloper_instructions = """\n{body}\n"""\n'
+
+
+def write_if_changed(run, path, text, label):
+    try:
+        same = open(path, encoding="utf-8").read() == text
+    except FileNotFoundError:
+        same = False
+    if same:
+        return
+    if run.fix:
+        backup_once(path, "codex-" + os.path.basename(path))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+    run.note("codex", label)
+
+
+def step_codex(run):
+    """Codex has no @imports and no Claude plugin agents: render both from the Claude Code originals."""
+    cfg = CONFIG.get("codex")
+    if not cfg or not os.path.isdir(x("~/.codex")):
+        return
+    parts = [cfg["instructionsHeader"]]
+    for f in cfg["instructions"]:
+        if os.path.exists(x(f)):
+            parts.append(open(x(f), encoding="utf-8").read().strip())
+    write_if_changed(run, x("~/.codex/AGENTS.md"), "\n\n".join(parts) + "\n", "~/.codex/AGENTS.md from Claude instructions")
+    active = active_plugin_dirs()
+    for plugin, prefix in cfg["agentsFrom"].items():
+        d = os.path.join(active.get(plugin, ""), "agents")
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith(".md"):
+                name = prefix + f[:-3]
+                write_if_changed(run, x(f"~/.codex/agents/{name}.toml"), agent_toml(os.path.join(d, f), name.replace("-", "_")), f"~/.codex/agents/{name}.toml")
+
+
+def health():
+    issues = []
+    for s in repo_skills():
+        root = skill_root(s)
+        for dirpath, _, files in os.walk(os.path.join(root, "references")):
+            for f in files:
+                text = open(os.path.join(dirpath, f), encoding="utf-8").read()
+                for token in set(_vendor_paths(text)):
+                    if not os.path.exists(os.path.join(root, token)):
+                        issues.append(f"{s}: {f} points at missing {token}")
+    return issues
+
+
+def _glob(pattern):
+    import glob
+    return glob.glob(pattern)
+
+
+def _vendor_paths(text):
+    import re
+    return [m.rstrip(".,;:)") for m in re.findall(r"`(vendor/[A-Za-z0-9_.\-/]+)`", text)]
+
+
+def cmd_check(fix, quiet):
+    run = Run(fix)
+    for step in (step_links, step_absorbed, step_lock, step_opencode, step_broken, step_codex):
+        step(run)
+    run.save()
+    problems = health()
+    if quiet:
+        if run.actions:
+            kinds = {}
+            for k, _ in run.actions:
+                kinds[k] = kinds.get(k, 0) + 1
+            verb = "repaired" if fix else "drift"
+            print(f"skillsctl {verb}: " + ", ".join(f"{v} {k}" for k, v in kinds.items()) + " (details: skillsctl status)")
+        for p in problems:
+            print("skillsctl warning: " + p)
+    else:
+        if not run.actions:
+            print("skillsctl: everything in place")
+        for k, m in run.actions:
+            print(f"{'fixed' if fix else 'drift'} [{k}] {m}")
+        for p in problems:
+            print("warning: " + p)
+    return 0 if fix or not run.actions else 1
+
+
+def cmd_status():
+    dirs = agent_dirs()
+    for s in repo_skills():
+        target = os.path.realpath(skill_root(s))
+        for agent, d in agents_for(s, dirs).items():
+            link = os.path.join(d, s)
+            ok = os.path.islink(link) and os.path.realpath(link) == target
+            print(f"{s:16} {agent:12} {'ok' if ok else 'MISSING'}  {short(link)}")
+    v = vendored()
+    m = load_json(MANIFEST, {})
+    print(f"vendored: {len(v)}  kept: {len(load_json(KEPT, []))}  archived records: {len(m.get('archived', []))}  "
+          f"lock entries held: {len(m.get('lock', {}))}  opencode denies: {len(m.get('opencode', []))}")
+    print(f"state: {short(STATE)}")
+
+
+def cmd_restore(names):
+    m = load_json(MANIFEST, None)
+    if not m:
+        print("nothing archived")
+        return 1
+    names = set(names) or {r["name"] for r in m["archived"]} | set(m.get("lock", {}))
+    names &= set(vendored())
+    restored = []
+    for rec in reversed(m["archived"]):
+        if rec["name"] not in names or rec.get("restored"):
+            continue
+        if os.path.lexists(rec["path"]):
+            print(f"skip {short(rec['path'])}: something is already there")
+            continue
+        if rec["kind"] == "symlink":
+            os.symlink(rec["target"], rec["path"])
+        elif os.path.exists(rec["archived"]):
+            shutil.move(rec["archived"], rec["path"])
+        rec["restored"] = now()
+        restored.append(short(rec["path"]))
+    lock_path = x(CONFIG["npxSkillsLock"])
+    lock = load_json(lock_path, None)
+    if lock is not None:
+        for n in sorted(names):
+            if n in m.get("lock", {}):
+                lock["skills"][n] = m["lock"].pop(n)
+        save_json(lock_path, lock)
+    kept = sorted(set(load_json(KEPT, [])) | names)
+    save_json(KEPT, kept)
+    oc = x(CONFIG["opencodeConfig"])
+    cfg = load_json(oc, None)
+    if cfg and isinstance(cfg.get("permission", {}).get("skill"), dict):
+        for n in names:
+            if cfg["permission"]["skill"].get(n) == "deny":
+                cfg["permission"]["skill"].pop(n)
+        save_json(oc, cfg)
+    save_json(MANIFEST, m)
+    for r in restored:
+        print("restored " + r)
+    print(f"kept (no longer archived by check): {', '.join(sorted(names))}")
+    return 0
+
+
+def file_map(path):
+    out = {}
+    for root, _, fs in os.walk(path):
+        for f in fs:
+            if f == ".DS_Store":
+                continue
+            p = os.path.join(root, f)
+            out[os.path.relpath(p, path).replace("SKILL.upstream.md", "SKILL.md")] = p
+    return out
+
+
+def tree_hash(path):
+    h = hashlib.sha256()
+    for root, _, fs in sorted(os.walk(path)):
+        for f in sorted(fs):
+            p = os.path.join(root, f)
+            rel = os.path.relpath(p, path).replace("SKILL.upstream.md", "SKILL.md")
+            h.update(rel.encode())
+            h.update(open(p, "rb").read())
+    return h.hexdigest()
+
+
+def cmd_sync(names, apply):
+    v = vendored()
+    names = names or sorted(v)
+    for n in names:
+        meta = v.get(n)
+        if not meta:
+            print(f"{n}: not vendored")
+            continue
+        up = meta.get("upstream") or {}
+        if up.get("sourceType") != "github" or not up.get("sourceUrl") or not up.get("skillPath"):
+            print(f"{n}: no git upstream recorded ({up.get('sourceType', 'manual install')}); review by hand")
+            continue
+        sub = os.path.dirname(up["skillPath"])
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                subprocess.run(["git", "clone", "--quiet", "--depth", "1", "--filter=blob:none", "--sparse", up["sourceUrl"], tmp],
+                               check=True, capture_output=True, timeout=120)
+                subprocess.run(["git", "-C", tmp, "sparse-checkout", "set", sub], check=True, capture_output=True, timeout=120)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                print(f"{n}: fetch failed ({e})")
+                continue
+            src = os.path.join(tmp, sub)
+            if not os.path.isdir(src):
+                print(f"{n}: {sub} no longer exists upstream")
+                continue
+            dst = os.path.join(skill_root(meta["hub"]), "vendor", n)
+            same = tree_hash(src.rstrip("/")) == tree_hash(dst) if os.path.exists(dst) else False
+            if same:
+                print(f"{n}: up to date")
+                continue
+            a, b = file_map(src), file_map(dst)
+            diff = [r for r in sorted(set(a) | set(b))
+                    if r not in a or r not in b or open(a[r], "rb").read() != open(b[r], "rb").read()]
+            print(f"{n}: upstream changed ({len(diff)} files differ)")
+            for r in diff[:12]:
+                print("   " + ("added upstream: " if r not in b else "removed upstream: " if r not in a else "changed: ") + r)
+            if apply:
+                shutil.rmtree(dst)
+                shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".git", ".DS_Store"))
+                if os.path.exists(os.path.join(dst, "SKILL.md")):
+                    os.rename(os.path.join(dst, "SKILL.md"), os.path.join(dst, "SKILL.upstream.md"))
+                sources_path = os.path.join(skill_root(meta["hub"]), "vendor", "SOURCES.json")
+                sources = json.load(open(sources_path))
+                sources["skills"][n]["treeSha256"] = tree_hash(dst)
+                sources["skills"][n]["syncedAt"] = datetime.date.today().isoformat()
+                save_json(sources_path, sources)
+                print(f"   applied: review `git diff` and fold new rules into the hub references")
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    cmd, rest = argv[0], argv[1:]
+    if cmd == "install":
+        return cmd_check(True, False)
+    if cmd == "check":
+        return cmd_check("--fix" in rest, "--quiet" in rest)
+    if cmd == "status":
+        return cmd_status() or 0
+    if cmd == "restore":
+        return cmd_restore([a for a in rest if not a.startswith("-")])
+    if cmd == "sync":
+        return cmd_sync([a for a in rest if not a.startswith("-")], "--apply" in rest)
+    print(f"unknown command: {cmd}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

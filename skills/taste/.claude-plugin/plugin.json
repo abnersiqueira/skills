@@ -1,0 +1,14 @@
+{
+  "name": "taste",
+  "version": "1.0.0",
+  "description": "Apple-grade art direction and finish for web UI: direction, audit, refine, review and learn, with a static AI-slop and motion lint.",
+  "author": {
+    "name": "Abner Siqueira",
+    "url": "https://github.com/abnersiqueira"
+  },
+  "repository": "https://github.com/abnersiqueira/skills",
+  "skills": [
+    "./"
+  ],
+  "license": "MIT"
+}

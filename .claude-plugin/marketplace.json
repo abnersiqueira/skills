@@ -1,0 +1,23 @@
+{
+  "name": "skills",
+  "owner": {
+    "name": "Abner Siqueira",
+    "url": "https://github.com/abnersiqueira"
+  },
+  "description": "Abner's agent skills outside uxlab: taste, the visual finish for web UI.",
+  "plugins": [
+    {
+      "name": "taste",
+      "source": "./skills/taste",
+      "description": "Apple-grade art direction and finish for web UI: direction, audit, refine, review and learn, with a static AI-slop and motion lint.",
+      "category": "design",
+      "keywords": [
+        "design",
+        "ui",
+        "taste",
+        "art-direction",
+        "motion"
+      ]
+    }
+  ]
+}

@@ -8,10 +8,10 @@ Four parts, each with one job. A design task moves through them in this order.
 
 | Part | Owns | Where it lives |
 |---|---|---|
-| [craft](https://github.com/diego3g/craft) | Designing a screen: the brief in DESIGN.md, states, options, critique | Plugin, `diego3g/craft` |
-| [uxlab](https://github.com/abnersiqueira/uxlab) | Building and proving it: stages from `init` to `ship`, the style catalogue, the gate and its browser checks | Plugin, `abnersiqueira/uxlab` |
+| [craft](https://github.com/diego3g/craft) | Optional. Its own screen-design flow (brief, states, options, critique), run when you ask for it by name | Plugin, `diego3g/craft` |
+| [uxlab](https://github.com/abnersiqueira/uxlab) | The design flow for product screens, start to finish: the visual direction (real references it finds itself, variations to pick from), the build, the six-lens `improve` relay, the gate and its browser checks | Plugin, `abnersiqueira/uxlab` |
 | [taste](skills/taste/SKILL.md) | The visual finish: direction for sites, `audit`, `refine`, `review`, `learn` | Plugin from this repo |
-| [Emil Kowalski's skills](https://github.com/emilkowalski/skills) | Motion, gestures, worst-case data, the details people feel | Installed with `npx skills`; seven of them are pinned inside uxlab |
+| [Emil Kowalski's skills](https://github.com/emilkowalski/skills) | Motion, gestures, worst-case data, the details people feel | Installed with `npx skills`; eleven of them are pinned inside uxlab |
 
 Every check that needs a browser runs through uxlab's `scripts/pw.sh`: Playwright with the installed Chrome, in a clean context, with its tools in `~/.cache/uxlab/tools`. Nothing is added to your project.
 
@@ -42,7 +42,7 @@ Every check that needs a browser runs through uxlab's `scripts/pw.sh`: Playwrigh
 npx skills@latest add emilkowalski/skills -g
 ```
 
-Choose every skill. The seven uxlab already carries (`animate`, `emil-design-eng`, `mobile-native`, `improve-animations`, `find-animation-opportunities`, `apple-design`, `animation-vocabulary`) are archived by `skillsctl` in the next step, so each one exists once.
+Choose every skill. The ones uxlab already carries (`animate`, `emil-design-eng`, `mobile-native`, `improve-animations`, `find-animation-opportunities`, `apple-design`, `animation-vocabulary`, `fix-layout-shift`, `interrupt-ui`, `learn-taste`) are archived by `skillsctl` in the next step, so each one exists once. uxlab also carries his `prototype`, under the name `prototype-picker`, so an installed `prototype` stays.
 
 ### 3. skillsctl (every agent, and self-repair)
 
@@ -79,10 +79,11 @@ Otherwise the first browser check installs them.
 
 | Situation | Run |
 |---|---|
-| New product, no DESIGN.md | `/craft-setup`, then lock a style (uxlab `visual-design` → `style-archetypes`, 62 archetypes), then `/uxlab:init` |
-| A screen or component | `/craft` → `/uxlab:build` → `/uxlab:harden` → `craft-critique` → `/uxlab:ship` |
+| New product, no DESIGN.md | `/uxlab:init`: it drafts DESIGN.md from the code and locks a style (uxlab `visual-design` → `style-archetypes`, 62 archetypes) |
+| A new screen, or a redesign | `/uxlab:plan` (it captures references, asks how many variations you want, and writes the visual thesis) → `/uxlab:build` → `/uxlab:harden` → `/uxlab:ship` |
+| "Melhorar" a screen that exists | `/uxlab:improve`: clarity → patterns → hierarchy → words and states → motion → access, each fixing before the next |
 | Existing app, weekly or before a launch | `/uxlab:build` in Polish mode: `break-ui` → layout shift → `mobile-native` → `review-animations` → `emil-design-eng` → `taste refine` → `/uxlab:ship` |
-| Options for a screen, or "I don't like it" | `craft-explore` |
+| Options for a screen, or "I don't like it" | `/uxlab:plan`, and answer the variations question with a number |
 | Motion feels slow, janky or missing | `remove-animations` → `improve-animations` → `find-animation-opportunities` (you pick) → `animate` → `animation-performance` |
 | Drawers, sheets, swipe | `pick-ui-library` → `gestures` → `mobile-native` → `animation-performance` |
 | Something moves after it loads | `/uxlab:harden layout-shift` |

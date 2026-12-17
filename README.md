@@ -11,7 +11,7 @@ Four parts, each with one job. uxlab leads a design task; the others come in whe
 | [craft](https://github.com/diego3g/craft) | Optional. Its own screen-design flow (brief, states, options, critique), run when you ask for it by name | Plugin, `diego3g/craft` |
 | [uxlab](https://github.com/abnersiqueira/uxlab) | The design flow for product screens, start to finish: the visual direction (real references it finds itself, variations to pick from), the build, the six-lens `improve` relay, the gate and its browser checks | Plugin, `abnersiqueira/uxlab` |
 | [taste](skills/taste/SKILL.md) | The visual finish: direction for sites, `audit`, `refine`, `review`, `learn` | Plugin from this repo |
-| [Emil Kowalski's skills](https://github.com/emilkowalski/skills) | Motion, gestures, worst-case data, the details people feel | Installed with `npx skills`; eleven of them are pinned inside uxlab |
+| [Emil Kowalski's skills](https://github.com/emilkowalski/skills) | Motion, gestures, worst-case data, the details people feel | Installed with `npx skills`; twelve of them are pinned inside uxlab |
 
 Every check that needs a browser runs through uxlab's `scripts/pw.sh`: Playwright with the installed Chrome, in a clean context, with its tools in `~/.cache/uxlab/tools`. Nothing is added to your project.
 
@@ -42,7 +42,7 @@ Every check that needs a browser runs through uxlab's `scripts/pw.sh`: Playwrigh
 npx skills@latest add emilkowalski/skills -g
 ```
 
-Choose every skill. The ones uxlab already carries (`animate`, `emil-design-eng`, `mobile-native`, `improve-animations`, `find-animation-opportunities`, `apple-design`, `animation-vocabulary`, `fix-layout-shift`, `interrupt-ui`, `learn-taste`) are archived by `skillsctl` in the next step, so each one exists once. uxlab also carries his `prototype`, under the name `prototype-picker`, so an installed `prototype` stays.
+Choose every skill. The ones uxlab already carries (`animate`, `emil-design-eng`, `mobile-native`, `improve-animations`, `find-animation-opportunities`, `apple-design`, `animation-vocabulary`, `fix-layout-shift`, `interrupt-ui`, `learn-taste`, `ui-research`) are archived by `skillsctl` in the next step, so each one exists once. uxlab also carries his `prototype`, under the name `prototype-picker`, so an installed `prototype` stays.
 
 ### 3. skillsctl (every agent, and self-repair)
 

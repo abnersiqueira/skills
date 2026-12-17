@@ -71,7 +71,6 @@ not change. Say so and replace it, unless the user says it is the brand.
 - **design-analysis** measures; use it in `audit` and `review` when a URL or a dev server is available.
 - **Emil Kowalski's skills** (github.com/emilkowalski/skills, MIT) are the motion and physical-feel authority, distilled in [motion.md](references/motion.md): the gate (does it animate at all), springs and gestures, materials, the three reduced-* signals, Apple's eight principles. When the task is only motion, hand off by the table at the end of that file (`animate`, `review-animations`, `improve-animations`, `choreograph`, `gestures`, `mobile-native`, `animation-performance`, `break-ui`). Where motion.md and an older vendored copy disagree (uxlab's `vendor/apple-design` is a 2026-09-25 snapshot), motion.md wins.
 - **frontend-design** (Anthropic) agrees with this skill on direction. Its warning about AI clusters (cream + serif + terracotta, black + acid green, broadsheet hairlines, SaaS card kit) is in [tells.md](references/tells.md).
-- Do not run antiwebslop alongside this skill: same job, overlapping lint, a mandatory WIP banner.
 
 ## Non-negotiables (every mode)
 

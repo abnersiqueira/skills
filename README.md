@@ -4,7 +4,7 @@ A design kit for coding agents, and `skillsctl`, which keeps it installed and in
 
 ## The kit
 
-Four parts, each with one job. A design task moves through them in this order.
+Four parts, each with one job. uxlab leads a design task; the others come in where it calls them.
 
 | Part | Owns | Where it lives |
 |---|---|---|
